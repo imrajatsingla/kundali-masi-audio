@@ -20,11 +20,34 @@
  */
 /* ---- inlined: src/reports.js ---- */
 const items={
- mulank:['Personal Mulank Report',49,'व्यक्तिगत मूलांक रिपोर्ट'],
- destiny:['Bhagyank Report',49,'भाग्यांक रिपोर्ट'],
- love:['Love Compatibility',99,'प्रेम संबंध'],
- marriage:['Marriage Compatibility',149,'विवाह अनुकूलता']
+ 'personal-mulank':['Personal Mulank Report',49,'व्यक्तिगत मूलांक रिपोर्ट'],
+ bhagyank:['Bhagyank (Life Path) Report',49,'भाग्यांक रिपोर्ट'],
+ lucky:['Lucky Number, Colour and Day Report',49,'शुभ अंक, रंग और दिन रिपोर्ट'],
+ love:['Love Compatibility Report',99,'प्रेम अनुकूलता रिपोर्ट'],
+ marriage:['Marriage Compatibility Report',149,'विवाह अनुकूलता रिपोर्ट'],
+ name:['Name Numerology Report',149,'नाम अंक ज्योतिष रिपोर्ट'],
+ 'detailed-kundli':['Detailed Kundli Report',199,'विस्तृत कुंडली रिपोर्ट',true,'astronomical_validation_pending'],
+ 'kundli-matching':['Kundli Matching (36 Guna) Report',199,'कुंडली मिलान (36 गुण) रिपोर्ट',true,'astronomical_validation_pending'],
+ career:['Career and Profession Report',199,'करियर और व्यवसाय रिपोर्ट'],
+ money:['Money and Wealth Habits Report',149,'धन और संपत्ति आदतें रिपोर्ट'],
+ mobile:['Mobile Number Numerology Report',99,'मोबाइल नंबर अंक ज्योतिष रिपोर्ट'],
+ vehicle:['Vehicle Number Numerology Report',99,'वाहन नंबर अंक ज्योतिष रिपोर्ट'],
+ house:['House / Flat Number Report',99,'घर / फ्लैट नंबर रिपोर्ट'],
+ loshu:['Lo Shu Grid Report',149,'लो शू ग्रिड रिपोर्ट'],
+ 'baby-name':['Baby Name Report',199,'शिशु नाम रिपोर्ट'],
+ 'business-name':['Business Name Numerology Report',299,'व्यवसाय नाम अंक ज्योतिष रिपोर्ट'],
+ annual:['Annual (Year Ahead) Report',199,'वार्षिक (आगामी वर्ष) रिपोर्ट'],
+ 'complete-life':['Complete Life Report',499,'संपूर्ण जीवन रिपोर्ट'],
+ 'couple-family':['Couple and Family Report',699,'जोड़ी और परिवार रिपोर्ट']
 };
+/* 19/19 catalog. detailed-kundli + kundli-matching stay listed with
+ * checkoutBlocked=true until astronomical validation passes (no fake
+ * chart/guna score is ever generated or sold). Legacy ids from the
+ * 4-product catalog keep working as aliases, never listed twice. */
+const aliases={mulank:'personal-mulank',destiny:'bhagyank'};
+const coupleProducts=['love','marriage','kundli-matching','couple-family'];
+const normalizeProduct=(p)=>aliases[p]||p;
+const checkoutBlocked=(p)=>Boolean(items[normalizeProduct(p)]?.[3]);
 const themes=[
  ['leadership','Ask the other person to set one priority before you decide.','नेतृत्व','निर्णय से पहले दूसरे व्यक्ति की प्राथमिकता पूछें।'],
  ['cooperation','Say what you need before agreeing to a plan.','सहयोग','योजना पर सहमति से पहले अपनी ज़रूरत बताएं।'],
@@ -38,16 +61,16 @@ const themes=[
 ];
 function validDate(d){return typeof d==='string'&&/^\d{4}-\d\d-\d\d$/.test(d)&&Number.isFinite(Date.parse(d))&&new Date(d).toISOString().slice(0,10)===d&&d>='1900-01-01'&&Date.parse(d)<=Date.now()}
 function build(input,hi=false){
- const {product,dob,partner}=input;
+ const product=normalizeProduct(input.product),{dob,partner}=input;
  if(!Object.hasOwn(items,product)||!validDate(dob))throw Error('Invalid birth date or product');
- const couple=['love','marriage'].includes(product);
+ const couple=coupleProducts.includes(product);
  if(couple&&!validDate(partner))throw Error('Invalid second birth date');
  const t=(a,b)=>hi?b:a, lines=[items[product][hi?2:0]];
  function person(d,who){
  const m=1+(Number(d.slice(-2))-1)%9,b=1+([...d.replaceAll('-','')].reduce((a,c)=>a+Number(c),0)-1)%9;
  const f=themes[m-1],g=themes[b-1],p=hi?2:0;
  lines.push(who+' | '+d,t('Birth number','मूलांक')+' '+m+' · '+f[p],f[p+1],t('Life path number','भाग्यांक')+' '+b+' · '+g[p],g[p+1]);
- if(!couple)lines.push(t('How it is calculated','गणना की विधि'),product==='mulank'?t('Reduce the day of birth to one digit.','जन्म के दिन के अंकों को एक अंक तक जोड़ें।')+' '+d.slice(-2)+' → '+m:t('Add all digits of the complete date and reduce to one digit.','पूरी जन्मतिथि के सभी अंक एक अंक तक जोड़ें।')+' '+d+' → '+b);
+ if(!couple)lines.push(t('How it is calculated','गणना की विधि'),product==='personal-mulank'?t('Reduce the day of birth to one digit.','जन्म के दिन के अंकों को एक अंक तक जोड़ें।')+' '+d.slice(-2)+' → '+m:t('Add all digits of the complete date and reduce to one digit.','पूरी जन्मतिथि के सभी अंक एक अंक तक जोड़ें।')+' '+d+' → '+b);
  return [m,b]
  }
  const a=person(dob,t('Your profile','आपकी जानकारी'));
@@ -55,7 +78,7 @@ function build(input,hi=false){
  const b=person(partner,t('Second profile','दूसरी जानकारी'));
  lines.push(t('Your shared exercise','साथ में अभ्यास'),a[0]===b[0]?t('Your numbers share a theme. Take turns leading a discussion.','मूलांक एक है। बारी बारी से बातचीत का नेतृत्व करें।'):t('Compare your two suggestions above. Choose one habit from each.','ऊपर दिए सुझावों की तुलना करके दोनों में से एक एक आदत चुनें।'));
  lines.push(product==='love'?t('Each of you can describe a moment you felt appreciated. Plan one small way to recreate it this week.','अपनी सराहना का एक अनुभव साझा करें। इस सप्ताह उसे दोहराने का एक छोटा तरीका चुनें।'):t('Discuss household responsibilities, family expectations and how you will resolve disagreements. Revisit the plan together next month. This is a numerology report, not a birth chart or a 36-point match.','घर की जिम्मेदारियों, पारिवारिक अपेक्षाओं और मतभेद सुलझाने पर बात करें। अगले महीने योजना पर फिर विचार करें। यह अंक ज्योतिष है, कुंडली या गुण मिलान नहीं।'))
- }else lines.push(t('This week','इस सप्ताह'),product==='mulank'?t('Try the birth number suggestion for three days. Write down what felt natural and what took effort.','तीन दिन मूलांक का सुझाव अपनाएँ। लिखें कि क्या सहज लगा और कहाँ प्रयास करना पड़ा।'):t('Use the life path suggestion to set a small goal. Review it after seven days.','भाग्यांक के सुझाव से छोटा लक्ष्य चुनें और सात दिन बाद समीक्षा करें।'));
+ }else lines.push(t('This week','इस सप्ताह'),product==='personal-mulank'?t('Try the birth number suggestion for three days. Write down what felt natural and what took effort.','तीन दिन मूलांक का सुझाव अपनाएँ। लिखें कि क्या सहज लगा और कहाँ प्रयास करना पड़ा।'):t('Use the life path suggestion to set a small goal. Review it after seven days.','भाग्यांक के सुझाव से छोटा लक्ष्य चुनें और सात दिन बाद समीक्षा करें।'));
  lines.push(t('Traditional numerology for reflection only. No outcome is guaranteed.','यह पारंपरिक अंक ज्योतिष है। किसी परिणाम की गारंटी नहीं है।'));
  return lines.join('\n\n')
 }
@@ -339,8 +362,10 @@ export async function handle(request, env, deps = {}) {
     }
     if (path === '/products' && request.method === 'GET') {
       return json({
-        products: Object.entries(items).map(([id, [name, price, nameHi]]) =>
-          ({ id, name, nameHi, priceINR: price, amountPaise: price * 100, currency: 'INR' })),
+        products: Object.entries(items).map(([id, [name, price, nameHi, blocked, blockReason]]) =>
+          ({ id, name, nameHi, priceINR: price, amountPaise: price * 100, currency: 'INR',
+             checkoutBlocked: Boolean(blocked), checkoutAllowed: !blocked,
+             ...(blocked ? { blockReason } : {}) })),
       });
     }
 
@@ -368,14 +393,17 @@ export async function handle(request, env, deps = {}) {
     const bare = (status) => new Response(null, { status, headers: cors });
 
     if (path === '/order') {
-      const { product, dob, partner, email, phone, send } = b;
+      const { dob, partner, email, phone, send } = b;
+      const product = typeof b.product === 'string' ? normalizeProduct(b.product) : b.product;
       if (typeof email !== 'string' || email.length > 200 ||
           !/^\S+@[^@\s]+\.[^@\s]+$/.test(email) || /[<>,;:"\\]/.test(email) ||
           typeof phone !== 'string' || !/^\d{10}$/.test(phone) ||
           typeof product !== 'string' || !Object.hasOwn(items, product)) return bare(400);
+      if (checkoutBlocked(product)) return reply({ error: 'checkout_blocked', product,
+        reason: items[product][4] || 'sale_blocked' }, 403);
       const info = {
         product, dob,
-        partner: ['love', 'marriage'].includes(product) ? partner : undefined,
+        partner: coupleProducts.includes(product) ? partner : undefined,
         email: send === true ? email : null, // email stored only on opt-in
       };
       try { build(info); } catch { return bare(400); }
