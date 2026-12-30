@@ -1,0 +1,13 @@
+name = "kundali-masi-backend"
+main = "worker-bundle.js"
+compatibility_date = "2024-09-23"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "kundali-masi"
+database_id = "a02cf4c5-8ea5-4f4f-824b-0e5f07310c6d"
+
+[vars]
+SITE_ORIGIN = "https://www.kundalimasi.in"
+ALLOW_LIVE = "false"
