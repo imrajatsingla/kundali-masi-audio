@@ -15,6 +15,8 @@
  *       POST /redownload same token check, refund/expiry re-checked
  *       POST /email    opt-in only + email provider configured
  *       POST /recover  email fresh token (generic response, old token rotated)
+ *       POST /auth/request|verify|logout  email OTP + magic-link account (no password)
+ *       POST /account/reports|report     My Reports, re-download paid reports
  *       POST /webhook  Razorpay events, raw-body signature, event-id dedupe
  *       GET  /health   flags only, no secrets    GET /products  public catalog
  */
@@ -83,7 +85,7 @@ function build(input,hi=false){
  return lines.join('\n\n')
 }
 
-/* ---- end reports.js ---- */
+
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -285,12 +287,12 @@ export async function handle(request, env, deps = {}) {
         if (row.status !== 'refunded') { await setStatus(row, 'refunded'); log('refunded', row); }
         return { state: 'refunded' };
       }
-      if (paidPayment && paidPayment.status === 'captured' && order.status === 'paid') {
-        return { state: 'paid', payment: paidPayment };
-      }
-      return { state: 'pending' };
+      /* paid was recorded only after capture or a verified checkout
+       * signature; API lag (payment not listed yet / still authorized)
+       * must not revoke delivery. Refund evidence above still revokes. */
+      return { state: 'paid', payment: paidPayment || { id: row.paid } };
     }
-    if (valid && order.status === 'paid') {
+    if (valid) {
       const other = await first('SELECT id FROM sales WHERE paid=? AND id<>?', valid.id, row.id);
       if (other) return { state: 'reused' };
       const now = Date.now();
@@ -357,7 +359,7 @@ export async function handle(request, env, deps = {}) {
         emailConfigured: Boolean(emailProvider(env)),
         emailProvider: emailProvider(env),
         webhookConfigured: Boolean(env.RAZORPAY_WEBHOOK_SECRET),
-        live: String(env.RAZORPAY_KEY_ID || '').startsWith('rzp_live_'),
+        live: String(env.RAZORPAY_KEY_ID || '').startsWith('rzp_live_'), account: true,
       });
     }
     if (path === '/products' && request.method === 'GET') {
@@ -404,7 +406,7 @@ export async function handle(request, env, deps = {}) {
       const info = {
         product, dob,
         partner: coupleProducts.includes(product) ? partner : undefined,
-        email: send === true ? email : null, // email stored only on opt-in
+        email, sendEmail: send === true, // email = account identity; sendEmail = delivery opt-in
       };
       try { build(info); } catch { return bare(400); }
 
@@ -434,7 +436,7 @@ export async function handle(request, env, deps = {}) {
           VALUES(?,?,?,?,?,?,?,?,?,?,'created',NULL,NULL,?,NULL,?,?)`,
           order.id, await sha256Hex(token), await cipher.enc(token), idem || null, payloadHash,
           await cipher.enc(JSON.stringify(info)),
-          info.email ? await cipher.hash(info.email.toLowerCase()) : null,
+          await cipher.hash(info.email.toLowerCase()),
           product, amount, 'INR', now, now + unpaidTtlMs, now);
       } catch (e) {
         if (idem) { // concurrent replay won the insert; return its response
@@ -455,20 +457,57 @@ export async function handle(request, env, deps = {}) {
       if (!row) return bare(403);
       if (expired(row) && row.status !== 'refunded') return reply({ status: 'expired' }, 410);
       const pid = b.razorpay_payment_id;
-      if (!row.paid && pid) { // checkout callback: signature must verify
+      let signatureVerified = false;
+      if (pid) { // checkout callback: signature must verify (also on retry)
         const sig = b.razorpay_signature;
         if (b.razorpay_order_id !== row.id || typeof pid !== 'string' || typeof sig !== 'string' ||
             !timingEqHex(await hmacHex(env.RAZORPAY_KEY_SECRET, `${row.id}|${pid}`), sig)) {
           return bare(403);
         }
+        signatureVerified = true;
       }
-      const { state } = await settle(row);
+      /* Razorpay's checkout signature (HMAC of order_id|payment_id with the
+       * key secret) is itself proof Razorpay completed this payment for this
+       * server-priced order. The REST fetch is a second check (amount/refund);
+       * if it fails or lags (order still 'attempted', payment not yet listed)
+       * we must not strand a paying customer on 202 forever. Fallback only
+       * when signature verified, or payment was already recorded paid; a
+       * settle() verdict of failed/refunded/mismatch still blocks delivery,
+       * and later settle() calls re-check refunds once API is back. */
+      async function markPaidBySignature() {
+        if (row.paid) return row.paid === pid || !pid;
+        const other = await first('SELECT id FROM sales WHERE paid=? AND id<>?', pid, row.id);
+        if (other) return false;
+        const now = Date.now();
+        const r = await run(
+          `UPDATE sales SET paid=?, status='paid', paid_at=?, expires_at=?, updated=?
+           WHERE id=? AND paid IS NULL`, pid, now, now + downloadTtlMs, now, row.id);
+        if (!r.meta || !r.meta.changes) {
+          const fresh = await byId(row.id);
+          if (!fresh || fresh.paid !== pid) return false;
+          Object.assign(row, fresh); return true;
+        }
+        Object.assign(row, { paid: pid, status: 'paid', paid_at: now, expires_at: now + downloadTtlMs });
+        log('paid_signature_fallback', row);
+        return true;
+      }
+      let state;
+      try {
+        ({ state } = await settle(row));
+        if (state === 'pending' && signatureVerified) {
+          state = (await markPaidBySignature()) ? 'paid' : 'reused';
+        }
+      } catch (e) {
+        if (signatureVerified && await markPaidBySignature()) state = 'paid';
+        else if (row.paid && row.status === 'paid') state = 'paid'; // already verified once
+        else throw e;
+      }
       if (state === 'paid') {
         const info = await infoOf(row);
         return reply({
           status: 'paid', product: row.product, orderId: row.id,
           en: build(info), hi: build(info, true),
-          canEmail: Boolean(info.email && emailProvider(env)),
+          canEmail: Boolean(info.sendEmail && emailProvider(env)),
           emailConfigured: Boolean(emailProvider(env)),
           expiresAt: row.expires_at,
         });
@@ -477,7 +516,7 @@ export async function handle(request, env, deps = {}) {
       if (state === 'refunded') return reply({ status: 'refunded' }, 410);
       return reply({ status: state }, 409);
     }
-    if (path === '/collect' || path === '/redownload') return deliver();
+    if (path === '/collect' || path === '/redownload') return await deliver();
 
     if (path === '/cancel') {
       const row = await byToken(b.token);
@@ -502,7 +541,7 @@ export async function handle(request, env, deps = {}) {
         return reply({ status: state }, state === 'pending' ? 202 : state === 'refunded' ? 410 : 409);
       }
       const info = await infoOf(row);
-      if (!info.email) return reply({ error: 'email_not_opted_in' }, 400);
+      if (!info.sendEmail) return reply({ error: 'email_not_opted_in' }, 400);
       if (row.email_sent_at && b.resend !== true) return reply({ sent: true, duplicate: true });
       const en = build(info), hi = build(info, true);
       const link = env.REDOWNLOAD_URL && env.REDOWNLOAD_URL.includes('{token}')
@@ -552,6 +591,102 @@ export async function handle(request, env, deps = {}) {
         }
       }
       return reply({ accepted: true }, 202);
+    }
+
+
+    /* ---------- account: email OTP + magic link, no password ---------- */
+    const validEmail = (e) => typeof e === 'string' && e.length <= 200 &&
+      /^\S+@[^@\s]+\.[^@\s]+$/.test(e) && !/[<>,;:"\\]/.test(e);
+    async function sessionAuth() {
+      if (typeof b.session !== 'string' || b.session.length < 32) return null;
+      const row = await first('SELECT * FROM sessions WHERE token_hash=?', await sha256Hex(b.session));
+      if (!row || Date.now() > row.expires_at) return null;
+      await run('UPDATE sessions SET last_seen=? WHERE token_hash=?', Date.now(), row.token_hash);
+      return row;
+    }
+    if (path === '/auth/request') {
+      if (!validEmail(b.email)) return bare(400);
+      if (!rateOk(`auth:${ip}`, 5, 3600000) || !rateOk(`authmail:${b.email.toLowerCase()}`, 3, 3600000))
+        return reply({ error: 'rate_limited' }, 429);
+      if (!emailProvider(env)) return reply({ error: 'email_not_configured' }, 503);
+      const email = b.email.toLowerCase();
+      const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 1000000).padStart(6, '0');
+      const magic = randomHex(32);
+      const emailHash = await cipher.hash(email);
+      await run(`INSERT INTO auth_codes(email_hash,code_hash,token_hash,attempts,expires_at,created)
+        VALUES(?,?,?,0,?,?) ON CONFLICT(email_hash) DO UPDATE SET code_hash=excluded.code_hash,
+        token_hash=excluded.token_hash, attempts=0, expires_at=excluded.expires_at, created=excluded.created`,
+        emailHash, await cipher.hash(`${email}:${code}`), await sha256Hex(magic),
+        Date.now() + 10 * 60000, Date.now());
+      const link = `${origin}/?km_login=${magic}`;
+      try {
+        await sendEmail(env, fetchImpl, { to: email,
+          subject: 'Kundali Masi login code',
+          text: `Your login code is ${code} (valid 10 minutes).\n\nOr tap this one-time login link:\n${link}\n\nIf you did not ask, ignore this email.` });
+      } catch (e) { log('auth_email_failed', null); return reply({ error: 'email_send_failed' }, 502); }
+      return reply({ accepted: true }, 202);
+    }
+    if (path === '/auth/verify') {
+      let emailHash = null, email = null;
+      if (typeof b.token === 'string' && b.token.length >= 32) {
+        const row = await first('SELECT * FROM auth_codes WHERE token_hash=?', await sha256Hex(b.token));
+        if (!row || Date.now() > row.expires_at) return bare(403);
+        emailHash = row.email_hash;
+        await run('DELETE FROM auth_codes WHERE email_hash=?', emailHash);
+        // email plaintext is not stored in auth_codes; recover from a paid sale if any,
+        // otherwise session still works for reports bought later with same email_hash.
+        const sale = await first('SELECT info_enc FROM sales WHERE email_hash=? ORDER BY created DESC LIMIT 1', emailHash);
+        if (sale) { try { email = (await infoOf(sale)).email || null; } catch {} }
+      } else if (validEmail(b.email) && typeof b.code === 'string' && /^\d{6}$/.test(b.code)) {
+        email = b.email.toLowerCase();
+        emailHash = await cipher.hash(email);
+        const row = await first('SELECT * FROM auth_codes WHERE email_hash=?', emailHash);
+        if (!row || Date.now() > row.expires_at || row.attempts >= 5) return bare(403);
+        if (!timingEqHex(await cipher.hash(`${email}:${b.code}`), row.code_hash)) {
+          await run('UPDATE auth_codes SET attempts=attempts+1 WHERE email_hash=?', emailHash);
+          return bare(403);
+        }
+        await run('DELETE FROM auth_codes WHERE email_hash=?', emailHash);
+      } else return bare(400);
+      const session = randomHex(32);
+      const expires = Date.now() + 90 * 864e5;
+      await run('INSERT INTO sessions(token_hash,email_hash,email_enc,expires_at,created,last_seen) VALUES(?,?,?,?,?,?)',
+        await sha256Hex(session), emailHash, email ? await cipher.enc(email) : null, expires, Date.now(), Date.now());
+      return reply({ session, email, expiresAt: expires });
+    }
+    if (path === '/auth/logout') {
+      if (typeof b.session === 'string')
+        await run('DELETE FROM sessions WHERE token_hash=?', await sha256Hex(b.session));
+      return reply({ ok: true });
+    }
+    if (path === '/account/reports') {
+      const sess = await sessionAuth();
+      if (!sess) return bare(403);
+      const { results } = await db.prepare(
+        `SELECT id,product,amount,status,paid_at,created FROM sales
+         WHERE email_hash=? AND paid IS NOT NULL ORDER BY paid_at DESC LIMIT 100`)
+        .bind(sess.email_hash).all();
+      return reply({ reports: (results || []).map((r) => ({
+        orderId: r.id, product: r.product,
+        name: (items[r.product] || [r.product])[0],
+        amountINR: r.amount / 100, status: r.status,
+        paidAt: r.paid_at, created: r.created })) });
+    }
+    if (path === '/account/report') {
+      const sess = await sessionAuth();
+      if (!sess || typeof b.orderId !== 'string') return bare(403);
+      const row = await first('SELECT * FROM sales WHERE id=? AND email_hash=?', b.orderId, sess.email_hash);
+      if (!row || !row.paid) return bare(403);
+      const { state } = await settle(row); // refund re-checked, no download expiry for account
+      if (state === 'paid') {
+        const info = await infoOf(row);
+        return reply({ status: 'paid', product: row.product, orderId: row.id,
+          name: (items[row.product] || [row.product])[0],
+          en: build(info), hi: build(info, true) });
+      }
+      if (state === 'pending') return reply({ status: 'pending', retryAfterSeconds: 5 }, 202);
+      if (state === 'refunded') return reply({ status: 'refunded' }, 410);
+      return reply({ status: state }, 409);
     }
 
     return bare(404);
