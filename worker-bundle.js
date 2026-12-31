@@ -5,6 +5,9 @@
  *   razorpay SDK   -> fetch + Basic auth     nodemailer  -> Resend/Brevo HTTP API
  *   node:crypto    -> WebCrypto (HMAC-SHA256, AES-256-GCM, SHA-256)
  *   pdfkit         -> minimal hand-built text PDF (EN only; HI stays UTF-8 .txt)
+ * 15/19 reports checkout-blocked (13 content_not_ready generic reports +
+ * 2 astronomical_validation_pending); only personal-mulank, bhagyank,
+ * love, marriage can be ordered. Blocked: /checkout 403, POST /order 403.
  * Behaviour/endpoints/states are identical to v12. Secrets ONLY from env
  * (wrangler secret put / .dev.vars). Never hard-code a real secret here.
  *
@@ -25,23 +28,23 @@
 const items={
  'personal-mulank':['Personal Mulank Report',49,'व्यक्तिगत मूलांक रिपोर्ट'],
  bhagyank:['Bhagyank (Life Path) Report',49,'भाग्यांक रिपोर्ट'],
- lucky:['Lucky Number, Colour and Day Report',49,'शुभ अंक, रंग और दिन रिपोर्ट'],
+ lucky:['Lucky Number, Colour and Day Report',49,'शुभ अंक, रंग और दिन रिपोर्ट',true,'content_not_ready'],
  love:['Love Compatibility Report',99,'प्रेम अनुकूलता रिपोर्ट'],
  marriage:['Marriage Compatibility Report',149,'विवाह अनुकूलता रिपोर्ट'],
- name:['Name Numerology Report',149,'नाम अंक ज्योतिष रिपोर्ट'],
+ name:['Name Numerology Report',149,'नाम अंक ज्योतिष रिपोर्ट',true,'content_not_ready'],
  'detailed-kundli':['Detailed Kundali Report',199,'विस्तृत कुंडली रिपोर्ट',true,'astronomical_validation_pending'],
  'kundli-matching':['Kundali Matching (36 Guna) Report',199,'कुंडली मिलान (36 गुण) रिपोर्ट',true,'astronomical_validation_pending'],
- career:['Career and Profession Report',199,'करियर और व्यवसाय रिपोर्ट'],
- money:['Money and Wealth Habits Report',149,'धन और संपत्ति आदतें रिपोर्ट'],
- mobile:['Mobile Number Numerology Report',99,'मोबाइल नंबर अंक ज्योतिष रिपोर्ट'],
- vehicle:['Vehicle Number Numerology Report',99,'वाहन नंबर अंक ज्योतिष रिपोर्ट'],
- house:['House / Flat Number Report',99,'घर / फ्लैट नंबर रिपोर्ट'],
- loshu:['Lo Shu Grid Report',149,'लो शू ग्रिड रिपोर्ट'],
- 'baby-name':['Baby Name Report',199,'शिशु नाम रिपोर्ट'],
- 'business-name':['Business Name Numerology Report',299,'व्यवसाय नाम अंक ज्योतिष रिपोर्ट'],
- annual:['Annual (Year Ahead) Report',199,'वार्षिक (आगामी वर्ष) रिपोर्ट'],
- 'complete-life':['Complete Life Report',499,'संपूर्ण जीवन रिपोर्ट'],
- 'couple-family':['Couple and Family Report',699,'जोड़ी और परिवार रिपोर्ट']
+ career:['Career and Profession Report',199,'करियर और व्यवसाय रिपोर्ट',true,'content_not_ready'],
+ money:['Money and Wealth Habits Report',149,'धन और संपत्ति आदतें रिपोर्ट',true,'content_not_ready'],
+ mobile:['Mobile Number Numerology Report',99,'मोबाइल नंबर अंक ज्योतिष रिपोर्ट',true,'content_not_ready'],
+ vehicle:['Vehicle Number Numerology Report',99,'वाहन नंबर अंक ज्योतिष रिपोर्ट',true,'content_not_ready'],
+ house:['House / Flat Number Report',99,'घर / फ्लैट नंबर रिपोर्ट',true,'content_not_ready'],
+ loshu:['Lo Shu Grid Report',149,'लो शू ग्रिड रिपोर्ट',true,'content_not_ready'],
+ 'baby-name':['Baby Name Report',199,'शिशु नाम रिपोर्ट',true,'content_not_ready'],
+ 'business-name':['Business Name Numerology Report',299,'व्यवसाय नाम अंक ज्योतिष रिपोर्ट',true,'content_not_ready'],
+ annual:['Annual (Year Ahead) Report',199,'वार्षिक (आगामी वर्ष) रिपोर्ट',true,'content_not_ready'],
+ 'complete-life':['Complete Life Report',499,'संपूर्ण जीवन रिपोर्ट',true,'content_not_ready'],
+ 'couple-family':['Couple and Family Report',699,'जोड़ी और परिवार रिपोर्ट',true,'content_not_ready']
 };
 
 const itemsPa={
@@ -56,10 +59,11 @@ const itemsPa={
  annual:'ਸਾਲਾਨਾ (ਆਉਣ ਵਾਲਾ ਸਾਲ) ਰਿਪੋਰਟ','complete-life':'ਸੰਪੂਰਨ ਜੀਵਨ ਰਿਪੋਰਟ',
  'couple-family':'ਜੋੜੀ ਅਤੇ ਪਰਿਵਾਰ ਰਿਪੋਰਟ'
 };
-/* 19/19 catalog. detailed-kundli + kundli-matching stay listed with
- * checkoutBlocked=true until astronomical validation passes (no fake
- * chart/guna score is ever generated or sold). Legacy ids from the
- * 4-product catalog keep working as aliases, never listed twice. */
+/* 19/19 catalog, only 4 open: personal-mulank, bhagyank, love, marriage.
+ * 13 generic reports blocked content_not_ready (owner review pending);
+ * detailed-kundli + kundli-matching blocked astronomical_validation_pending
+ * (no fake chart/guna score is ever generated or sold). Legacy ids keep
+ * working as aliases, never listed twice. */
 const aliases={mulank:'personal-mulank',destiny:'bhagyank'};
 const coupleProducts=['love','marriage','kundli-matching','couple-family'];
 const normalizeProduct=(p)=>aliases[p]||p;
@@ -353,13 +357,13 @@ a{color:#085346}</style></head><body><main>
 <p><a href="https://www.kundalimasi.in/">← Kundali Masi</a></p>
 <h1>${name}</h1><div class="card">
 <p class="price">₹${price}</p><p>Digital report. No shipping. Payment is verified on our server before download.</p>
-${blocked ? '<p><strong>This report is not open for purchase yet.</strong> No payment can be taken for it right now.</p>' : ''}
+${blocked ? `<p><strong>Coming Soon — this report is not open for purchase yet.</strong> No payment can be taken for it right now.</p><p>${items[product][4] === 'astronomical_validation_pending' ? 'Reason: astronomical calculation validation is still pending, so no chart or guna score is sold until it is verified.' : 'Reason: report content is still under owner review.'}</p>` : ''}
 ${known && !blocked ? `<form id="f">
 <label>Your name<input name="name" autocomplete="name" required maxlength="80"></label>
 <label>Mobile (10 digit)<input name="phone" autocomplete="tel-national" inputmode="numeric" pattern="[0-9]{10}" maxlength="10" required></label>
 <label>Email<input name="email" type="email" autocomplete="email" required></label>
 <label>Date of birth<input name="dob" type="date" min="1900-01-01" required></label>
-${couple ? '<label>Partner date of birth<input name="partner" type="date" min="1900-01-01" required></label>' : ''}
+${couple ? '<label>Partner name (optional)<input name="partnerName" maxlength="80"></label><label>Partner date of birth<input name="partner" type="date" min="1900-01-01" required></label>' : ''}
 ${kundali ? '<label>Birth time<input name="birthTime" type="time" required></label><label>Birth place<input name="birthPlace" required maxlength="120"></label>' : ''}
 <fieldset><legend>Report language</legend>
 <label><input type="radio" name="language" value="hi"> हिंदी</label>
@@ -375,7 +379,7 @@ ${kundali ? '<label>Birth time<input name="birthTime" type="time" required></lab
 <button data-lang="en">Download English PDF</button>
 <button data-lang="hi">Download Hindi PDF</button>
 <button data-lang="pa">Download Punjabi PDF</button></div>
-<article id="report" style="white-space:pre-wrap"></article>` : '<p>Unknown report.</p>'}
+<article id="report" style="white-space:pre-wrap"></article>` : blocked ? '<p><a href="https://www.kundalimasi.in/">See reports that are open</a></p>' : '<p>Unknown report.</p>'}
 <p id="msg" role="status"></p>
 <p><a href="https://www.kundalimasi.in/p/privacy-policy.html">Privacy</a> ·
 <a href="https://www.kundalimasi.in/p/terms-of-use.html">Terms</a> ·
@@ -424,7 +428,10 @@ try{var saved=JSON.parse(localStorage.getItem('km-checkout-'+product)||'null');
  if(saved&&saved.token){token=saved.token;checkBtn.style.display='block';
  msg.textContent='Previous order found ('+saved.orderId+'). Tap Check payment — do not pay again.'}}catch(e){}
 </script></body></html>`;
-  return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+  // Direct URL to a blocked report is a hard 403 (no form, no pay button);
+  // unknown report id is 404. Only the 4 open reports return 200.
+  return new Response(html, { status: blocked ? 403 : known ? 200 : 404,
+    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
 }
 
 export async function handle(request, env, deps = {}) {
@@ -600,7 +607,7 @@ export async function handle(request, env, deps = {}) {
     const bare = (status) => new Response(null, { status, headers: cors });
 
     if (path === '/order') {
-      const { dob, partner, email, phone, send, name, language, birthTime, birthPlace } = b;
+      const { dob, partner, partnerName, email, phone, send, name, language, birthTime, birthPlace } = b;
       const product = typeof b.product === 'string' ? normalizeProduct(b.product) : b.product;
       if (typeof email !== 'string' || email.length > 200 ||
           !/^\S+@[^@\s]+\.[^@\s]+$/.test(email) || /[<>,;:"\\]/.test(email) ||
@@ -609,6 +616,7 @@ export async function handle(request, env, deps = {}) {
       if (checkoutBlocked(product)) return reply({ error: 'checkout_blocked', product,
         reason: items[product][4] || 'sale_blocked' }, 403);
       if (name !== undefined && (typeof name !== 'string' || name.length > 80)) return bare(400);
+      if (partnerName !== undefined && (typeof partnerName !== 'string' || partnerName.length > 80)) return bare(400);
       if (language !== undefined && !['en', 'hi', 'pa'].includes(language)) return bare(400);
       if ((product === 'detailed-kundli' || product === 'kundli-matching') &&
           (typeof birthTime !== 'string' || !/^\d{2}:\d{2}$/.test(birthTime) ||
@@ -624,6 +632,7 @@ export async function handle(request, env, deps = {}) {
       const info = {
         product, dob,
         partner: coupleProducts.includes(product) ? partner : undefined,
+        partnerName: coupleProducts.includes(product) ? (partnerName || undefined) : undefined,
         email, name: name || undefined, language: language || 'en',
         birthTime: birthTime || undefined, birthPlace: birthPlace || undefined,
         phone, sendEmail: send === true, // email = account identity; sendEmail = delivery opt-in
@@ -864,6 +873,9 @@ export async function handle(request, env, deps = {}) {
       return reply({ accepted: true }, 202);
     }
     if (path === '/auth/verify') {
+      if (!rateOk(`authverify:${ip}`, 20, 3600000) ||
+          (validEmail(b.email) && !rateOk(`authverify-mail:${b.email.toLowerCase()}`, 10, 3600000)))
+        return reply({ error: 'rate_limited' }, 429);
       let emailHash = null, email = null;
       if (typeof b.token === 'string' && b.token.length >= 32) {
         const row = await first('SELECT * FROM auth_codes WHERE token_hash=?', await sha256Hex(b.token));
