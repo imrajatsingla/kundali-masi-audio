@@ -392,7 +392,7 @@ Free tools are free; detailed reports are paid. Order details are stored securel
 <script>
 var product=${JSON.stringify(product)},session=null,token=null,receipt=null;
 var msg=document.getElementById('msg');
-function api(path,body){return fetch(path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}).then(async function(r){var j=await r.json().catch(function(){return{}});if(!r.ok&&r.status!==202)throw Error(j.error||('Error '+r.status));return j})}
+function api(path,body,headers){return fetch(path,{method:'POST',headers:Object.assign({'content-type':'application/json'},headers||{}),body:JSON.stringify(body)}).then(async function(r){var j=await r.json().catch(function(){return{}});if(!r.ok&&r.status!==202)throw Error(j.error||('Error '+r.status));return j})}
 function formData(){var f=document.getElementById('f');var d=Object.fromEntries(new FormData(f));d.send=d.send==='on';return d}
 var otpBtn=document.getElementById('otpBtn'),verifyBtn=document.getElementById('verifyBtn'),payBtn=document.getElementById('payBtn'),checkBtn=document.getElementById('checkBtn');
 if(otpBtn)otpBtn.onclick=async function(){try{msg.textContent='Sending OTP…';await api('/auth/request',{email:formData().email});msg.textContent='OTP sent to your email. Valid 10 minutes.'}catch(e){msg.textContent=e.message}};
@@ -405,7 +405,7 @@ async function collect(){msg.textContent='Verifying payment on server…';
  var lang=formData().language;
  document.getElementById('report').textContent=j[lang]||j.en;
  document.getElementById('dl').style.display='flex';checkBtn.style.display='none';
- try{localStorage.removeItem('km-checkout-'+product)}catch(e){}}
+ try{localStorage.removeItem('km-checkout-'+product);localStorage.removeItem('km-idem-'+product)}catch(e){}}
 if(checkBtn)checkBtn.onclick=function(){collect().catch(function(e){msg.textContent=e.message+' Do not pay again.'})};
 document.querySelectorAll('#dl button').forEach(function(b){b.onclick=async function(){
  var r=await fetch('/download',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:token,lang:b.dataset.lang})});
@@ -414,7 +414,7 @@ document.querySelectorAll('#dl button').forEach(function(b){b.onclick=async func
  a.download='kundali-masi-'+product+'-'+b.dataset.lang+'.pdf';a.click();}});
 var f=document.getElementById('f');
 if(f)f.onsubmit=async function(e){e.preventDefault();payBtn.disabled=true;
- try{var d=formData();var o=await api('/order',Object.assign({},d,{product:product,session:session}));
+ try{var d=formData();var idem=null;try{idem=localStorage.getItem('km-idem-'+product);if(!idem){idem=(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random());localStorage.setItem('km-idem-'+product,idem)}}catch(err){} var o=await api('/order',Object.assign({},d,{product:product,session:session}),idem?{'Idempotency-Key':idem}:null);
  token=o.token;try{localStorage.setItem('km-checkout-'+product,JSON.stringify({token:token,orderId:o.id}))}catch(err){}
  var rz=new Razorpay({key:o.key,order_id:o.id,amount:o.amount,currency:'INR',name:'Kundali Masi',
   description:${JSON.stringify(name)},prefill:{name:d.name,email:d.email,contact:d.phone},
@@ -463,6 +463,72 @@ export async function handle(request, env, deps = {}) {
   }
   const expired = (row) => row.expires_at && Date.now() > row.expires_at;
 
+  /* ---- automatic delivery: email + failed-order alert (no manual send) ---- */
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function withRetry(fn, tries = 3) {
+    let err;
+    for (let i = 0; i < tries; i++) {
+      try { return await fn(i); } catch (e) { err = e; if (i < tries - 1) await sleep(150 * (i + 1)); }
+    }
+    throw err;
+  }
+  async function alertAdmin(event, row) {
+    // Best-effort owner notification; order id/product/status only, no buyer PII.
+    if (!env.ADMIN_ALERT_EMAIL || !emailProvider(env)) return;
+    try {
+      await sendEmail(env, fetchImpl, { to: env.ADMIN_ALERT_EMAIL,
+        subject: `Kundali Masi alert: ${event}`,
+        text: `Event: ${event}\nOrder: ${row && row.id}\nProduct: ${row && row.product}\nStatus: ${row && row.status}\nCheck Worker logs / Razorpay dashboard. No buyer details in this alert.` });
+    } catch { log('admin_alert_failed', row, { alertEvent: event }); }
+  }
+  /* Send report email exactly once: atomic claim on email_sent_at stops
+   * concurrent collect/webhook/retry calls double-sending. On failure the
+   * claim is released so the next settle/collect/webhook retries delivery. */
+  async function deliverEmail(row, { resend = false, token = null } = {}) {
+    if (!emailProvider(env)) return { sent: false, reason: 'email_not_configured' };
+    const info = await infoOf(row);
+    if (!info.sendEmail) return { sent: false, reason: 'email_not_opted_in' };
+    const claimAt = Date.now();
+    const claim = resend
+      ? await run('UPDATE sales SET email_sent_at=?, updated=? WHERE id=?', claimAt, claimAt, row.id)
+      : await run('UPDATE sales SET email_sent_at=?, updated=? WHERE id=? AND email_sent_at IS NULL',
+          claimAt, claimAt, row.id);
+    if (!claim.meta || !claim.meta.changes) return { sent: true, duplicate: true };
+    try {
+      const link = token && env.REDOWNLOAD_URL && env.REDOWNLOAD_URL.includes('{token}')
+        ? `\nRe-download (keep private, expires): ${env.REDOWNLOAD_URL.replace('{token}', token)}\n` : '';
+      await withRetry(async () => {
+        const en = build(info), hi = build(info, 'hi'), pa = build(info, 'pa');
+        await sendEmail(env, fetchImpl, {
+          to: info.email,
+          subject: `Your Kundali Masi report — ${items[row.product][0]}`,
+          text: `${en}\n\n---\n\n${hi}\n\n---\n\n${pa}\n\nOrder: ${row.id}${link}` +
+            'Traditional numerology for reflection only. No outcome is guaranteed. ' +
+            'You can also log in at www.kundalimasi.in and re-download from My Reports.',
+          attachments: [
+            { filename: `kundali-masi-${row.product}-en.pdf`, content: reportPdf(info, 'en') },
+            { filename: `kundali-masi-${row.product}-hi.pdf`, content: reportPdf(info, 'hi') },
+            { filename: `kundali-masi-${row.product}-pa.pdf`, content: reportPdf(info, 'pa') },
+          ],
+        });
+      });
+    } catch (e) {
+      await run('UPDATE sales SET email_sent_at=NULL, updated=? WHERE id=? AND email_sent_at=?',
+        Date.now(), row.id, claimAt);
+      row.email_sent_at = null;
+      log('email_failed', row);
+      await alertAdmin('report_email_delivery_failed', row);
+      return { sent: false, reason: 'email_send_failed' };
+    }
+    row.email_sent_at = claimAt;
+    log('email_sent', row);
+    return { sent: true };
+  }
+  async function autoEmail(row) {
+    if (!row || !row.paid || row.email_sent_at || row.status === 'refunded') return;
+    try { await deliverEmail(row); } catch (e) { log('auto_email_error', row); }
+  }
+
   /* Best-effort per-isolate rate limit (Workers isolates are ephemeral;
    * hard limits belong in Cloudflare WAF rate-limiting rules if needed). */
   const buckets = handle._buckets || (handle._buckets = new Map());
@@ -498,6 +564,7 @@ export async function handle(request, env, deps = {}) {
       /* paid was recorded only after capture or a verified checkout
        * signature; API lag (payment not listed yet / still authorized)
        * must not revoke delivery. Refund evidence above still revokes. */
+      await autoEmail(row); // retry email if an earlier delivery attempt failed
       return { state: 'paid', payment: paidPayment || { id: row.paid } };
     }
     if (valid) {
@@ -510,10 +577,11 @@ export async function handle(request, env, deps = {}) {
       if (!r.meta || !r.meta.changes) { const fresh = await byId(row.id); return settle(fresh); }
       Object.assign(row, { paid: valid.id, status: 'paid', paid_at: now, expires_at: now + downloadTtlMs });
       log('paid', row);
+      await autoEmail(row);
       return { state: 'paid', payment: valid };
     }
-    if (refunded) { await setStatus(row, 'refunded'); return { state: 'refunded' }; }
-    if (wrongAmount) return { state: 'mismatch' };
+    if (refunded) { await setStatus(row, 'refunded'); await alertAdmin('order_refunded', row); return { state: 'refunded' }; }
+    if (wrongAmount) { await alertAdmin('payment_amount_mismatch', row); return { state: 'mismatch' }; }
     if (mine.some((p) => p.status === 'authorized' || p.status === 'created')) {
       if (row.status === 'created') await setStatus(row, 'pending');
       return { state: 'pending' };
@@ -567,6 +635,7 @@ export async function handle(request, env, deps = {}) {
         emailConfigured: Boolean(emailProvider(env)),
         emailProvider: emailProvider(env),
         webhookConfigured: Boolean(env.RAZORPAY_WEBHOOK_SECRET),
+        adminAlertConfigured: Boolean(env.ADMIN_ALERT_EMAIL && emailProvider(env)),
         live: String(env.RAZORPAY_KEY_ID || '').startsWith('rzp_live_'), account: true, checkout: true, languages: ['en', 'hi', 'pa'],
       });
     }
@@ -718,6 +787,7 @@ export async function handle(request, env, deps = {}) {
         }
         Object.assign(row, { paid: pid, status: 'paid', paid_at: now, expires_at: now + downloadTtlMs });
         log('paid_signature_fallback', row);
+        await autoEmail(row);
         return true;
       }
       let state;
@@ -782,35 +852,16 @@ export async function handle(request, env, deps = {}) {
       const row = await byToken(b.token);
       if (!row) return bare(403);
       if (!emailProvider(env)) return reply({ error: 'email_not_configured' }, 503);
-      const { state } = await settle(row);
+      const { state } = await settle(row); // settle auto-emails on paid
       if (state !== 'paid') {
         return reply({ status: state }, state === 'pending' ? 202 : state === 'refunded' ? 410 : 409);
       }
-      const info = await infoOf(row);
-      if (!info.sendEmail) return reply({ error: 'email_not_opted_in' }, 400);
-      if (row.email_sent_at && b.resend !== true) return reply({ sent: true, duplicate: true });
-      const en = build(info), hi = build(info, 'hi'), pa = build(info, 'pa');
-      const link = env.REDOWNLOAD_URL && env.REDOWNLOAD_URL.includes('{token}')
-        ? `\nRe-download (keep private, expires): ${env.REDOWNLOAD_URL.replace('{token}', b.token)}\n` : '';
-      try {
-        await sendEmail(env, fetchImpl, {
-          to: info.email,
-          subject: `Your Kundali Masi report — ${items[row.product][0]}`,
-          text: `${en}\n\n---\n\n${hi}\n\n---\n\n${pa}\n\nOrder: ${row.id}${link}` +
-            'Traditional numerology for reflection only. No outcome is guaranteed.',
-          attachments: [
-            { filename: `kundali-masi-${row.product}-en.pdf`, content: reportPdf(info, 'en') },
-            { filename: `kundali-masi-${row.product}-hi.pdf`, content: reportPdf(info, 'hi') },
-            { filename: `kundali-masi-${row.product}-pa.pdf`, content: reportPdf(info, 'pa') },
-          ],
-        });
-      } catch (e) {
-        log('email_failed', row);
-        return reply({ error: 'email_send_failed' }, 502);
-      }
-      await run('UPDATE sales SET email_sent_at=?, updated=? WHERE id=?', Date.now(), Date.now(), row.id);
-      log('email_sent', row);
-      return reply({ sent: true });
+      const fresh = await byId(row.id);
+      if (fresh.email_sent_at && b.resend !== true) return reply({ sent: true, duplicate: true });
+      const out = await deliverEmail(fresh, { resend: b.resend === true, token: b.token });
+      if (out.reason === 'email_not_opted_in') return reply({ error: 'email_not_opted_in' }, 400);
+      if (!out.sent) return reply({ error: 'email_send_failed' }, 502);
+      return reply({ sent: true, ...(out.duplicate ? { duplicate: true } : {}) });
     }
 
     if (path === '/recover') {
